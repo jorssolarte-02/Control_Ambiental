@@ -1,0 +1,19 @@
+var searchData=
+[
+  ['rawbuffer_0',['rawBuffer',['../control__acceso_8ino.html#a7fe29f0f8aabf38edf09d412407e219d',1,'control_acceso.ino']]],
+  ['rawhallactual_1',['rawHallActual',['../control__acceso_8ino.html#a6239fe811b4cfd60e5c0a7f429a9e82b',1,'control_acceso.ino']]],
+  ['rawluzactual_2',['rawLuzActual',['../control__acceso_8ino.html#a901011edd729db138b59da340b6fbe52',1,'control_acceso.ino']]],
+  ['rawmicroactual_3',['rawMicroActual',['../control__acceso_8ino.html#a3e4af83a4e7d56c38712cf4276a17383',1,'control_acceso.ino']]],
+  ['rawtocelsius_4',['rawToCelsius',['../control__acceso_8ino.html#a1cd4a08cc8df7c11e5f156c8c9334840',1,'control_acceso.ino']]],
+  ['reqcambioclave_5',['reqCambioClave',['../control__acceso_8ino.html#ae6239d5b7ff0e9f43e4f6e3a7498266d',1,'control_acceso.ino']]],
+  ['resetinput_6',['resetInput',['../control__acceso_8ino.html#a5c75c0f00c17b53cbf36f75396e90227',1,'control_acceso.ino']]],
+  ['rfid_7',['rfid',['../control__acceso_8ino.html#aeec95427474dcc90f3238d60d588958d',1,'control_acceso.ino']]],
+  ['rfid_5frst_5fpin_8',['RFID_RST_PIN',['../control__acceso_8ino.html#a27c1164823398252703d9b984801913c',1,'control_acceso.ino']]],
+  ['rfid_5fss_5fpin_9',['RFID_SS_PIN',['../control__acceso_8ino.html#abc1ed66a4b1904d16f6ab2c7dd4db779',1,'control_acceso.ino']]],
+  ['rfid_5fuid_5flen_10',['RFID_UID_LEN',['../control__acceso_8ino.html#a73c9f69d9332097cc69916411484b7e7',1,'control_acceso.ino']]],
+  ['rolconfigactual_11',['rolConfigActual',['../control__acceso_8ino.html#ab5c3583f26770e88535a6408447b4cee',1,'control_acceso.ino']]],
+  ['roldata_12',['RolData',['../struct_rol_data.html',1,'']]],
+  ['rolid_13',['rolID',['../struct_card_data.html#aaf7fac40b11a7f66df42f18e07125452',1,'CardData']]],
+  ['rowpins_14',['rowPins',['../control__acceso_8ino.html#a6d6753e0ae098b31e2f84d4024e361cf',1,'control_acceso.ino']]],
+  ['rows_15',['ROWS',['../control__acceso_8ino.html#a829655a147df70dd4cc94eae40a2204e',1,'control_acceso.ino']]]
+];
