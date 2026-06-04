@@ -1,3 +1,23 @@
+/**
+ * @file control_acceso.ino
+ * @brief Sistema de control de acceso y seguridad ambiental basado en una máquina de estados.
+ *
+ * @details
+ * El sistema gestiona el acceso de usuarios mediante PIN (teclado matricial) y tarjetas RFID,
+ * validando rol y horario de cada usuario. Una vez dentro, monitorea variables ambientales
+ * (temperatura y luz) y de seguridad de puertas (sensor Hall y micrófono), disparando una
+ * alarma cuando se superan los umbrales configurados. Tras 3 alarmas consecutivas se entra a
+ * un modo de gestión para reconfigurar los umbrales.
+ *
+ * La lógica se organiza con la librería StateMachineLib (8 estados) y tareas no bloqueantes
+ * con AsyncTaskLib. Los datos persistentes (reloj, roles y tarjetas) se almacenan en la EEPROM.
+ *
+ * Estados: CONFIG, INICIO, BLOQUEO, MONITOR, MONITOR_PUERTAS, ALARMA, GESTION, CAMBIO_CLAVE.
+ *
+ * @author  (Equipo de desarrollo)
+ * @date    2026
+ */
+
 #include <Servo.h>
 #include <AsyncTaskLib.h>   
 
@@ -51,19 +71,27 @@
 #define USER_NAME_LEN   16
 #define RFID_UID_LEN    4
 
+/**
+ * @struct RolData
+ * @brief Define un rol de usuario con su horario permitido de acceso.
+ */
 struct RolData {
-  char nombreRol[16];
-  uint8_t entryHour, entryMinute;
-  uint8_t exitHour, exitMinute;
+  char nombreRol[16];                 ///< Nombre del rol (texto).
+  uint8_t entryHour, entryMinute;     ///< Hora y minuto de entrada permitida.
+  uint8_t exitHour, exitMinute;       ///< Hora y minuto de salida permitida.
 };
 
+/**
+ * @struct CardData
+ * @brief Representa una tarjeta/usuario registrado en el sistema.
+ */
 struct CardData {
-  byte uid[RFID_UID_LEN];
-  char userName[USER_NAME_LEN];
-  char password[LONG_CONTRA + 1]; 
-  uint8_t rolID;                  
-  bool isActive;
-  uint8_t usosClave;
+  byte uid[RFID_UID_LEN];             ///< Identificador único (UID) de la tarjeta RFID.
+  char userName[USER_NAME_LEN];       ///< Nombre del usuario.
+  char password[LONG_CONTRA + 1];     ///< PIN de acceso (4 dígitos + terminador).
+  uint8_t rolID;                      ///< Índice del rol asignado (0-2).
+  bool isActive;                      ///< Indica si el registro está activo.
+  uint8_t usosClave;                  ///< Número de veces que se ha usado el PIN.
 };
 
 #define EEPROM_ADDR_ROLES_BASE  0
@@ -74,15 +102,19 @@ struct CardData {
 #define EEPROM_MAGIC_SIGNATURE  0xA5
 #define ENTRY_SIZE              sizeof(CardData)
 
+/**
+ * @enum State
+ * @brief Estados posibles de la máquina de estados principal.
+ */
 enum State { 
-  ST_CONFIG = 0, 
-  ST_INICIO, 
-  ST_BLOQUEO, 
-  ST_MONITOR, 
-  ST_MONITOR_PUERTAS, 
-  ST_ALARMA, 
-  ST_GESTION,
-  ST_CAMBIO_CLAVE
+  ST_CONFIG = 0,        ///< Configuración del sistema (reloj, roles, registro de tarjetas).
+  ST_INICIO,            ///< Pantalla de inicio: solicita PIN o tarjeta RFID.
+  ST_BLOQUEO,           ///< Sistema bloqueado temporalmente tras fallos.
+  ST_MONITOR,           ///< Monitoreo ambiental (temperatura y luz).
+  ST_MONITOR_PUERTAS,   ///< Monitoreo de puertas (sensor Hall y micrófono).
+  ST_ALARMA,            ///< Estado de alarma activa.
+  ST_GESTION,           ///< Gestión/cambio de umbrales tras alarmas repetidas.
+  ST_CAMBIO_CLAVE       ///< Cambio obligatorio de clave por expiración.
 };
 
 void iniciarConfiguracionSerial();
@@ -119,6 +151,11 @@ extern int rawMicroActual;
 extern bool ledState;
 extern bool botonConfigPulsado;
 extern bool configEsperandoRFID;
+
+/**
+ * @enum ConfigStep
+ * @brief Sub-pasos del proceso de configuración por puerto serial / teclado.
+ */
 extern enum ConfigStep { STEP_SET_CLOCK, STEP_ROLE_NAME, STEP_ROLE_ENTRY, STEP_ROLE_EXIT, STEP_WAIT_RFID, STEP_USER, STEP_ASSIGN_ROLE, STEP_WAIT_PIN } configStep;
 extern bool eepromYaEvaluada;
 extern int idxConfigTeclado;
@@ -160,9 +197,9 @@ uint8_t clockCurrentHour = 0;
 uint8_t clockCurrentMinute = 0;
 bool clockInitialized = false;
 
-Servo servoPuerta;
+Servo servoPuerta; 
 
-float umbralHall   = 450.0;
+float umbralHall   = 45.0;
 float umbralMicro  = 10.0;
 int   rawHallActual  = 0;
 int   rawMicroActual = 0;
@@ -233,14 +270,26 @@ bool flagFinBloqueo = false;
 bool flagMonAmbToPta = false;
 bool flagMonPtaToAmb = false;
 
+/// @brief Tarea de arranque: marca el sistema como iniciado tras 500 ms.
 AsyncTask tareaInicioSistema(500, false, []() { sistemaIniciado = true; });
+/// @brief Temporiza el paso de monitoreo ambiental a monitoreo de puertas (5 s).
 AsyncTask tareaMonAmbToPta(5000, false, []() { flagMonAmbToPta = true; });
+/// @brief Temporiza el regreso de monitoreo de puertas a ambiental (2 s).
 AsyncTask tareaMonPtaToAmb(2000, false, []() { flagMonPtaToAmb = true; });
+/// @brief Libera el cooldown de alarma ambiental tras 2 s.
 AsyncTask tareaCooldownAmb(2000, false, []() { alarmaCooldown = false; });
+/// @brief Libera el cooldown de alarma de puertas tras 2 s.
 AsyncTask tareaCooldownPta(2000, false, []() { alarmaCooldownPuertas = false; });
+/// @brief Marca el fin del bloqueo tras TIEMPO_BLOQUEO.
 AsyncTask tareaSalirBloqueo(TIEMPO_BLOQUEO, false, []() { flagFinBloqueo = true; });
+/// @brief Fuerza el bloqueo cuando un acceso queda fuera de horario.
 AsyncTask tareaFueraHorario(2000, false, []() { forzarBloqueo = true; });
 
+/**
+ * @brief Tarea ejecutada al finalizar una alarma (3 s).
+ * @details Decide si el sistema vuelve a monitoreo o escala a gestión de umbrales,
+ *          según el contador de alarmas del estado de origen (ambiental o puertas).
+ */
 AsyncTask tareaFinAlarma(3000, false, []() {
   if (estadoPrevioAlarma == ST_MONITOR) {
     if (alarmaContador >= 3) { gestionParaMonitorPuertas = false; alarmaAGestion = true; } 
@@ -251,6 +300,7 @@ AsyncTask tareaFinAlarma(3000, false, []() {
   }
 });
 
+/// @brief Tarea periódica (500 ms): lee y muestra la temperatura filtrada en MONITOR.
 AsyncTask tareaLeerTemperatura(500, true, []() {
   tempActual = leerTemperaturaFiltrada();
   if ((State)stateMachine.GetState() == ST_MONITOR) {
@@ -260,6 +310,7 @@ AsyncTask tareaLeerTemperatura(500, true, []() {
   }
 });
 
+/// @brief Tarea periódica (500 ms): lee y muestra el porcentaje de luz en MONITOR.
 AsyncTask tareaLeerLuz(500, true, []() {
   rawLuzActual = analogRead(PIN_LUZ);
   porcentajeLuz = constrain(map(rawLuzActual, 950, 400, 0, 100), 0, 100);
@@ -268,6 +319,7 @@ AsyncTask tareaLeerLuz(500, true, []() {
   }
 });
 
+/// @brief Tarea periódica (500 ms): lee Hall y micrófono en MONITOR_PUERTAS / ALARMA.
 AsyncTask tareaLeerSensoresPuerta(500, true, []() {
   State s = (State)stateMachine.GetState();
   if (s != ST_MONITOR_PUERTAS && s != ST_ALARMA) return;
@@ -279,6 +331,7 @@ AsyncTask tareaLeerSensoresPuerta(500, true, []() {
   }
 });
 
+/// @brief Tarea de parpadeo del LED rojo en BLOQUEO y ALARMA (con cadencias distintas).
 AsyncTask tareaBlinkLED(100, true, []() {
   State est = (State)stateMachine.GetState();
   if (est != ST_BLOQUEO && est != ST_ALARMA) return;
@@ -288,6 +341,7 @@ AsyncTask tareaBlinkLED(100, true, []() {
   else if (est == ST_ALARMA) tareaBlinkLED.Interval = ledState ? ALARM_RED_ON : ALARM_RED_OFF;
 });
 
+/// @brief Tarea (1 s) que actualiza la cuenta regresiva mostrada durante el bloqueo.
 AsyncTask tareaCuentaRegresivaBloqueo(1000, true, []() {
   if (segundosBloqueo > 0) {
     segundosBloqueo--;
@@ -295,14 +349,17 @@ AsyncTask tareaCuentaRegresivaBloqueo(1000, true, []() {
   lcd.setCursor(0, 1); lcd.print("Espere "); lcd.print(segundosBloqueo); lcd.print(" seg...  ");
 });
 
+/// @brief Antirrebote del botón de configuración (300 ms).
 AsyncTask tareaDebounceConfig(300, false, []() { if (digitalRead(PIN_BTN_CONFIG) == LOW) botonConfigPulsado = true; });
 
+/// @brief Mensaje y transición para acercar otra tarjeta tras registrar una (1.2 s).
 AsyncTask tareaMsgConfigDelay(1200, false, []() {
   lcd.clear(); lcd.setCursor(0, 0); lcd.print("ACERQUE OTRA TRJ...");
   configStep = STEP_WAIT_RFID;
   configEsperandoRFID = true;
 });
 
+/// @brief Tarea que reinicia la configuración tras formatear la EEPROM (1.5 s).
 AsyncTask tareaFormatDelay(1500, false, []() {
   eepromYaEvaluada = false;
   idxConfigTeclado = 0;
@@ -312,19 +369,24 @@ AsyncTask tareaFormatDelay(1500, false, []() {
   iniciarConfiguracionSerial();
 });
 
+/// @brief Marca de tiempo para apagar el buzzer de confirmación (1.3 s).
 AsyncTask tareaRfidBuzzerOff(1300, false, []() {});
 
+/// @brief Apaga el buzzer y arranca tareaRfidBuzzerOff (pitido corto de confirmación).
 AsyncTask tareaRfidBuzzerOn(200, false, []() {
   digitalWrite(PIN_BUZZER, LOW);
   tareaRfidBuzzerOff.Start();
 });
 
+/// @brief Tras el saludo de bienvenida (1.5 s), concede el acceso al monitoreo.
 AsyncTask tareaRfidToMonitor(1500, false, []() {
   accesoConcedido = true;
 });
 
+/// @brief Tras mostrar "PIN incorrecto" (1.5 s), reinicia la entrada de clave.
 AsyncTask tareaErrorClave(1500, false, []() { resetInput(); });
 
+/// @brief Tras error de "clave repetida" (2 s), vuelve a solicitar la nueva clave.
 AsyncTask tareaErrorCambioClave(2000, false, []() {
   lcd.clear(); lcd.setCursor(0,0); lcd.print("CLAVE EXPIRADA");
   lcd.setCursor(0,1); lcd.print("NUEVA:");
@@ -332,6 +394,11 @@ AsyncTask tareaErrorCambioClave(2000, false, []() {
   memset(bufferNuevaClave, 0, sizeof(bufferNuevaClave));
 });
 
+/**
+ * @brief Convierte una lectura ADC cruda a grados Celsius usando la ecuación de Steinhart-Hart.
+ * @param raw Valor crudo del ADC (0-1023) del termistor NTC.
+ * @return Temperatura en grados Celsius, o -999.0 si la lectura está fuera de rango válido.
+ */
 float rawToCelsius(int raw) {
   if(raw <= 5 || raw >= 1020) return -999.0; 
   float r_ntc = 10000.0 * ((float)raw / (1023.0 - (float)raw));
@@ -339,6 +406,12 @@ float rawToCelsius(int raw) {
   return tempK - 273.15;
 }
 
+/**
+ * @brief Lee la temperatura aplicando un filtro de promedio móvil.
+ * @details Mantiene un buffer circular de FILTRO_SIZE muestras y descarta valores
+ *          fuera del rango [-20, 90] °C devolviendo el último valor válido.
+ * @return Temperatura filtrada en grados Celsius.
+ */
 float leerTemperaturaFiltrada() {
   int raw = analogRead(PIN_TEMP);
   rawBuffer[bufIdx] = raw;
@@ -351,6 +424,11 @@ float leerTemperaturaFiltrada() {
   return temp;
 }
 
+/**
+ * @brief Actualiza el reloj interno del sistema a partir de millis().
+ * @details Calcula la hora y minuto actuales sumando el tiempo transcurrido desde el
+ *          arranque a la hora base configurada. No hace nada si el reloj no está inicializado.
+ */
 void actualizarRelojInterno() {
   if (!clockInitialized) return;
   unsigned long elapsed = millis() - clockStartMillis;
@@ -360,6 +438,9 @@ void actualizarRelojInterno() {
   clockCurrentMinute = totalMin % 60;
 }
 
+/**
+ * @brief Guarda en EEPROM la hora base del reloj y la firma de validez.
+ */
 void eepromGuardarReloyFirma() {
   EEPROM.update(EEPROM_ADDR_CLOCK, clockStartHour);
   EEPROM.update(EEPROM_ADDR_CLOCK + 1, clockStartMinute);
@@ -367,6 +448,11 @@ void eepromGuardarReloyFirma() {
   Serial.println("\nReloj guardado.");
 }
 
+/**
+ * @brief Carga desde EEPROM el reloj, los roles y valida la firma del sistema.
+ * @details Si la firma es válida inicializa el reloj; carga la lista de roles y
+ *          corrige el contador de tarjetas si excede el máximo permitido.
+ */
 void eepromCargarSistema() {
   clockStartHour = EEPROM.read(EEPROM_ADDR_CLOCK);
   clockStartMinute = EEPROM.read(EEPROM_ADDR_CLOCK + 1);
@@ -386,23 +472,41 @@ void eepromCargarSistema() {
   if (count > MAX_CARDS) EEPROM.update(EEPROM_ADDR_COUNT, 0);
 }
 
+/**
+ * @brief Persiste en EEPROM la totalidad del arreglo de roles.
+ */
 void eepromGuardarTodosLosRoles() {
   byte* ptr = (byte*)&listaRoles;
   for(size_t i = 0; i < sizeof(listaRoles); i++) EEPROM.update(EEPROM_ADDR_ROLES_BASE + i, ptr[i]);
 }
 
+/**
+ * @brief Escribe un registro de tarjeta en EEPROM en la posición indicada.
+ * @param index Índice del registro (0 a MAX_CARDS-1).
+ * @param data Puntero a la estructura CardData a guardar.
+ */
 void eepromWriteCard(int index, const CardData* data) {
   int addr = EEPROM_BASE_ENTRY + (index * ENTRY_SIZE);
   const byte* ptr = (const byte*)data;
   for(size_t i = 0; i < ENTRY_SIZE; i++) EEPROM.update(addr + i, ptr[i]);
 }
 
+/**
+ * @brief Lee un registro de tarjeta desde EEPROM.
+ * @param index Índice del registro a leer.
+ * @param data Puntero a la estructura CardData donde se almacenará el resultado.
+ */
 void eepromReadCard(int index, CardData* data) {
   int addr = EEPROM_BASE_ENTRY + (index * ENTRY_SIZE);
   byte* ptr = (byte*)data;
   for(size_t i = 0; i < ENTRY_SIZE; i++) ptr[i] = EEPROM.read(addr + i);
 }
 
+/**
+ * @brief Busca una tarjeta activa por su UID dentro de la EEPROM.
+ * @param uid Puntero al UID (RFID_UID_LEN bytes) a buscar.
+ * @return Índice del registro si se encuentra; -1 si no existe.
+ */
 int eepromFindCardByUID(byte* uid) {
   uint8_t count = EEPROM.read(EEPROM_ADDR_COUNT);
   for(int i = 0; i < count && i < MAX_CARDS; i++) {
@@ -413,6 +517,12 @@ int eepromFindCardByUID(byte* uid) {
   return -1;
 }
 
+/**
+ * @brief Verifica si la hora actual está dentro del horario permitido de un rol.
+ * @details Soporta horarios que cruzan la medianoche (entrada > salida).
+ * @param rol Estructura RolData con los horarios de entrada y salida.
+ * @return true si el acceso está dentro del horario; false en caso contrario.
+ */
 bool comprobarHorarioRol(RolData rol) {
   if (!clockInitialized) { Serial.println("\nReloj error."); return false; }
   if (rol.entryHour == 0 && rol.entryMinute == 0 && rol.exitHour == 0 && rol.exitMinute == 0 && strlen(rol.nombreRol) == 0) return false;
@@ -423,14 +533,25 @@ bool comprobarHorarioRol(RolData rol) {
   else return (minutosAhora >= minutosEntrada || minutosAhora <= minutosSalida);
 }
 
+/**
+ * @brief Apaga los tres LED (verde, azul y rojo).
+ */
 inline void apagarLEDs() { digitalWrite(PIN_VERDE, LOW); digitalWrite(PIN_AZUL, LOW); digitalWrite(PIN_ROJO, LOW); }
 
+/**
+ * @brief Reinicia el buffer de entrada de PIN y prepara la pantalla de inicio.
+ */
 void resetInput() { 
   memset(ingresado, 0, sizeof(ingresado)); 
   idxInput = 0; forzarBloqueo = false; accesoConcedido = false; 
   lcd.clear(); lcd.setCursor(0,0); lcd.print("DIGITE CONTRASENA:"); apagarLEDs(); 
 }
 
+/**
+ * @brief Lee el UID de una tarjeta RFID si hay una nueva presente.
+ * @param uidOut Buffer de salida donde se copia el UID leído.
+ * @return true si se leyó una tarjeta; false si no había tarjeta disponible.
+ */
 bool leerRFID(byte* uidOut) {
   if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) return false;
   for (byte i = 0; i < RFID_UID_LEN; i++) uidOut[i] = rfid.uid.uidByte[i];
@@ -438,6 +559,9 @@ bool leerRFID(byte* uidOut) {
   return true;
 }
 
+/**
+ * @brief Imprime por serial el encabezado de configuración e inicia el primer paso.
+ */
 void iniciarConfiguracionSerial() {
 
   Serial.println("\n=============================================");
@@ -448,6 +572,13 @@ void iniciarConfiguracionSerial() {
   serialIdx = 0;
 }
 
+/**
+ * @brief Procesa una línea recibida por serial según el paso de configuración actual.
+ * @details Máquina de pasos que configura el reloj, los 3 roles (nombre y horarios),
+ *          y el nombre/rol del usuario asociado a una tarjeta. Cada caso valida la
+ *          entrada y avanza al siguiente paso.
+ * @return true si la entrada fue procesada; false si el buffer estaba vacío.
+ */
 bool procesarEntradaSerial() {
   if (serialIdx == 0) return false;
   serialBuffer[serialIdx] = '\0';
@@ -514,6 +645,12 @@ bool procesarEntradaSerial() {
   serialIdx = 0; Serial.print("> "); return true;
 }
 
+/**
+ * @brief Procesa el acceso de un usuario validando horario y vigencia de la clave.
+ * @details Si está dentro de horario: concede acceso (incrementando usosClave) o exige
+ *          cambio de clave si superó los usos. Si está fuera de horario, deniega y bloquea.
+ * @param idx Índice del registro de tarjeta/usuario en EEPROM.
+ */
 void procesarAccesoUsuario(int idx) {
   usuarioActualIdx = idx;
   CardData card;
@@ -540,6 +677,12 @@ void procesarAccesoUsuario(int idx) {
   }
 }
 
+/**
+ * @brief Callback de entrada al estado CONFIG.
+ * @details Reinicia variables de configuración, enciende el LED azul y reinicia el RFID.
+ *          Si no hay reloj guardado arranca la configuración por serial; de lo contrario
+ *          muestra el menú e indica que se espera una tarjeta.
+ */
 void onEnterConfig() {
   configRFIDValido = false; configEsperandoRFID = false; rolConfigActual = 0;
   idxConfigTeclado = 0; eepromYaEvaluada = false; memset(configBufferTeclado, 0, sizeof(configBufferTeclado));
@@ -562,7 +705,7 @@ void onEnterConfig() {
     Serial.println("\n>> MODO CONFIGURACION <<");
     Serial.println("1. Tarjeta RFID");
     Serial.println("2. Boton(para salir)");
-    Serial.println("3. A-B-C en teclado formatear");
+    Serial.println("3. A-B-C en teclado borrar");
     Serial.println("\n una vez dentro del sistema preciona por teclado matricial dijite");
     Serial.println(" Boton D para cerarr sesion");
     Serial.println(" Boton # para volver a la configuracion del sistema");
@@ -571,8 +714,14 @@ void onEnterConfig() {
   }
 }
 
+/**
+ * @brief Callback de salida del estado CONFIG: restablece banderas y apaga LEDs.
+ */
 void onLeaveConfig() { configRFIDValido = false; configEsperandoRFID = true; apagarLEDs(); }
 
+/**
+ * @brief Callback de entrada al estado INICIO: limpia la entrada y cierra la puerta.
+ */
 void onEnterInicio() {
   resetInput(); 
   Serial.println("\n>> INICIO SISTEMA <<"); 
@@ -580,6 +729,11 @@ void onEnterInicio() {
   rfid.PCD_Init();
 }
 
+/**
+ * @brief Callback de entrada al estado BLOQUEO.
+ * @details Muestra el mensaje de bloqueo, inicia el parpadeo del LED rojo y la cuenta
+ *          regresiva de 8 segundos antes de volver a INICIO.
+ */
 void onEnterBloqueo() {
   apagarLEDs();
   lcd.clear(); lcd.setCursor(0,0); lcd.print("SISTEMA BLOQUEADO"); 
@@ -593,6 +747,9 @@ void onEnterBloqueo() {
   tareaCuentaRegresivaBloqueo.Start();
 }
 
+/**
+ * @brief Callback de salida del estado BLOQUEO: detiene las tareas asociadas.
+ */
 void onLeaveBloqueo() { 
   tareaBlinkLED.Stop();
   tareaSalirBloqueo.Stop();
@@ -600,6 +757,12 @@ void onLeaveBloqueo() {
   apagarLEDs(); lcd.clear(); 
 }
 
+/**
+ * @brief Callback de entrada al estado MONITOR (ambiental).
+ * @details Abre la puerta (servo a 90°), enciende el LED verde, precarga el filtro de
+ *          temperatura e inicia las tareas de lectura. Reinicia contadores de alarma si
+ *          se llega desde el inicio de sesión.
+ */
 void onEnterMonitor() { 
   lcd.clear(); lcd.setCursor(0,0); lcd.print("MONITOR AMBIENTAL"); 
   digitalWrite(PIN_VERDE, HIGH); servoPuerta.write(90);
@@ -614,24 +777,39 @@ void onEnterMonitor() {
   }
 }
 
+/**
+ * @brief Callback de salida del estado MONITOR: detiene tareas y registra el estado previo.
+ */
 void onLeaveMonitor() { 
   apagarLEDs(); lcd.clear(); 
   tareaMonAmbToPta.Stop(); tareaLeerTemperatura.Stop(); tareaLeerLuz.Stop();
   estadoPrevioAlarma = ST_MONITOR;
 }
 
+/**
+ * @brief Callback de entrada al estado MONITOR_PUERTAS: lee sensores Hall y micrófono.
+ */
 void onEnterMonitorPuertas() {
   lcd.clear(); lcd.setCursor(0,0); lcd.print("MONITOR PUERTAS");
   digitalWrite(PIN_VERDE, HIGH); servoPuerta.write(90);
   tareaMonPtaToAmb.Start(); tareaLeerSensoresPuerta.Start();
 }
 
+/**
+ * @brief Callback de salida del estado MONITOR_PUERTAS: detiene tareas y guarda estado previo.
+ */
 void onLeaveMonitorPuertas() {
   apagarLEDs(); lcd.clear();
   tareaMonPtaToAmb.Stop(); tareaLeerSensoresPuerta.Stop();
   estadoPrevioAlarma = ST_MONITOR_PUERTAS;
 }
 
+/**
+ * @brief Callback de entrada al estado ALARMA.
+ * @details Detiene las tareas de monitoreo, activa buzzer y parpadeo rápido del LED rojo,
+ *          cierra la puerta y muestra el origen de la alarma. Incrementa el contador
+ *          correspondiente (ambiental o de puertas) y activa su cooldown.
+ */
 void onEnterAlarma() {
   tareaLeerTemperatura.Stop(); tareaLeerLuz.Stop(); tareaLeerSensoresPuerta.Stop();
   tareaMonAmbToPta.Stop(); tareaMonPtaToAmb.Stop();
@@ -655,6 +833,9 @@ void onEnterAlarma() {
   }
 }
 
+/**
+ * @brief Callback de salida del estado ALARMA: apaga buzzer/LED e inicia el cooldown.
+ */
 void onLeaveAlarma() {
   digitalWrite(PIN_BUZZER, LOW);
   tareaBlinkLED.Stop(); tareaFinAlarma.Stop(); apagarLEDs(); lcd.clear();
@@ -662,6 +843,9 @@ void onLeaveAlarma() {
   else tareaCooldownPta.Start();
 }
 
+/**
+ * @brief Callback de entrada al estado CAMBIO_CLAVE: solicita la nueva clave.
+ */
 void onEnterCambioClave() {
   lcd.clear(); lcd.setCursor(0,0); lcd.print("LA CLAVE EXPIRO");
   lcd.setCursor(0,1); lcd.print("NUEVA:");
@@ -669,25 +853,96 @@ void onEnterCambioClave() {
   apagarLEDs(); digitalWrite(PIN_AZUL, HIGH);
 }
 
+/**
+ * @brief Condición de transición a BLOQUEO; consume la bandera forzarBloqueo.
+ * @return true si se debe bloquear el sistema.
+ */
 bool condBloqueoActivo() { if (forzarBloqueo) { forzarBloqueo = false; return true; } return false; }
+
+/**
+ * @brief Condición de fin de bloqueo; consume la bandera flagFinBloqueo.
+ * @return true cuando el tiempo de bloqueo ha finalizado.
+ */
 bool condFinBloqueo() { if (flagFinBloqueo) { flagFinBloqueo = false; return true; } return false; }
+
+/**
+ * @brief Condición de paso de monitoreo ambiental a monitoreo de puertas.
+ * @return true cuando expira el temporizador correspondiente.
+ */
 bool condMonAmbToPta() { if (flagMonAmbToPta) { flagMonAmbToPta = false; return true; } return false; }
+
+/**
+ * @brief Condición de regreso de monitoreo de puertas a ambiental.
+ * @return true cuando expira el temporizador correspondiente.
+ */
 bool condMonPtaToAmb() { if (flagMonPtaToAmb) { flagMonPtaToAmb = false; return true; } return false; }
+
+/**
+ * @brief Condición de transición CONFIG -> INICIO por pulsación del botón.
+ * @return true si se pulsó el botón de configuración.
+ */
 bool condBotonConfigPresionado() { if(botonConfigPulsado){ botonConfigPulsado = false; return true; } return false; }
+
+/**
+ * @brief Condición de transición INICIO -> CONFIG por la tecla '#'.
+ * @return true si se solicitó entrar a configuración.
+ */
 bool condTeclaHashPresionada() { if(transicionAConfig){ transicionAConfig = false; return true; } return false; }
+
+/**
+ * @brief Condición de disparo de alarma según el estado de monitoreo actual.
+ * @details En MONITOR compara temperatura/luz; en MONITOR_PUERTAS compara Hall/micrófono,
+ *          respetando el cooldown y el límite de 3 alarmas.
+ * @return true si se deben superar los umbrales para activar la alarma.
+ */
 bool condDispararAlarma() { 
   State s = (State)stateMachine.GetState();
   if (s == ST_MONITOR) return (!alarmaCooldown && alarmaContador < 3 && tempActual > umbralTemp && rawLuzActual < umbralLuz); 
   if (s == ST_MONITOR_PUERTAS) return (!alarmaCooldownPuertas && alarmaContadorPuertas < 3 && rawHallActual > umbralHall && rawMicroActual > umbralMicro);
   return false;
 }
+
+/**
+ * @brief Condición de regreso de ALARMA a MONITOR (alarma normalizada).
+ * @return true si la alarma debe normalizarse.
+ */
 bool condNormalizarAlarma() { if (alarmaAMonitor) { alarmaAMonitor = false; return true; } return false; }
+
+/**
+ * @brief Condición de transición de ALARMA a GESTION (tras 3 alarmas).
+ * @return true si se debe entrar a gestión de umbrales.
+ */
 bool condIrAGestion() { if (alarmaAGestion) { alarmaAGestion = false; return true; } return false; }
+
+/**
+ * @brief Condición de transición GESTION -> INICIO.
+ * @return true si se finalizó la gestión de umbrales.
+ */
 bool condGestionAInicio() { if (transicionGestionAInicio) { transicionGestionAInicio = false; return true; } return false; }
+
+/**
+ * @brief Condición de transición a CAMBIO_CLAVE por clave expirada.
+ * @return true si se requiere cambiar la clave.
+ */
 bool condReqCambioClave() { if (reqCambioClave) { reqCambioClave = false; return true; } return false; }
+
+/**
+ * @brief Condición de cierre de sesión (MONITOR -> INICIO).
+ * @return true si el usuario cerró sesión.
+ */
 bool condCierreSesion() { if (forzarCierreSesion) { forzarCierreSesion = false; monitorDesdeInicio = false; return true; } return false; }
+
+/**
+ * @brief Condición de acceso concedido (INICIO/CAMBIO_CLAVE -> MONITOR).
+ * @return true si el acceso fue concedido.
+ */
 bool condAccesoConcedido() { if (accesoConcedido) { accesoConcedido = false; monitorDesdeInicio = true; return true; } return false; }
 
+/**
+ * @brief Lee el teclado en INICIO para capturar el PIN o entrar a configuración.
+ * @details Acumula dígitos enmascarados en el LCD; la tecla '#' solicita ir a CONFIG.
+ *          Al completar LONG_CONTRA dígitos evalúa la contraseña.
+ */
 void tareaTeclado() {
   if(stateMachine.GetState() != ST_INICIO || idxInput >= LONG_CONTRA || tareaErrorClave.IsActive() || tareaRfidToMonitor.IsActive() || tareaFueraHorario.IsActive()) return;
   char key = keypad.getKey(); 
@@ -698,6 +953,11 @@ void tareaTeclado() {
   if(idxInput == LONG_CONTRA) evaluarContrasena();
 }
 
+/**
+ * @brief Compara el PIN ingresado contra las tarjetas registradas.
+ * @details Si encuentra coincidencia procesa el acceso; si no, incrementa los intentos
+ *          fallidos y fuerza el bloqueo al tercer intento.
+ */
 void evaluarContrasena() {
   ingresado[LONG_CONTRA] = '\0';
   int idxEncontrado = -1;
@@ -722,6 +982,11 @@ void evaluarContrasena() {
   }
 }
 
+/**
+ * @brief Gestiona el teclado durante el estado CONFIG.
+ * @details Captura el PIN al registrar una tarjeta (STEP_WAIT_PIN) y la guarda en EEPROM;
+ *          también detecta la secuencia "ABC" para formatear la EEPROM.
+ */
 void tareaTecladoConfig() {
   if(stateMachine.GetState() != ST_CONFIG || eepromYaEvaluada) return;
 
@@ -767,6 +1032,11 @@ void tareaTecladoConfig() {
   }
 }
 
+/**
+ * @brief Gestiona la lectura RFID en los estados CONFIG e INICIO.
+ * @details En CONFIG asocia el UID a la tarjeta temporal en registro; en INICIO busca la
+ *          tarjeta y procesa el acceso, bloqueando si no está registrada.
+ */
 void tareaRFID() {
   State est = (State)stateMachine.GetState();
   if(est != ST_CONFIG && est != ST_INICIO) return;
@@ -791,6 +1061,11 @@ void tareaRFID() {
   }
 }
 
+/**
+ * @brief Gestiona el teclado en el estado CAMBIO_CLAVE.
+ * @details Captura la nueva clave; si coincide con la anterior muestra error, de lo
+ *          contrario la guarda en EEPROM y concede acceso al monitoreo.
+ */
 void tareaTecladoCambioClave() {
   if (stateMachine.GetState() != ST_CAMBIO_CLAVE || tareaErrorCambioClave.IsActive() || tareaRfidToMonitor.IsActive()) return;
   char key = keypad.getKey();
@@ -819,6 +1094,9 @@ void tareaTecladoCambioClave() {
   }
 }
 
+/**
+ * @brief Detecta la tecla 'D' para cerrar sesión durante el monitoreo.
+ */
 void tareaTecladoSesion() {
   State s = (State)stateMachine.GetState();
   if (s == ST_MONITOR || s == ST_MONITOR_PUERTAS) {
@@ -830,6 +1108,11 @@ void tareaTecladoSesion() {
   }
 }
 
+/**
+ * @brief Lee el puerto serial durante la configuración y arma líneas completas.
+ * @details Acumula caracteres hasta recibir salto de línea y delega el procesamiento
+ *          a procesarEntradaSerial(). Se inhibe en los pasos que esperan RFID o PIN.
+ */
 void tareaConfigSerial() {
   if (stateMachine.GetState() != ST_CONFIG || configStep == STEP_WAIT_RFID || configStep == STEP_WAIT_PIN) return;
   while (Serial.available()) {
@@ -839,6 +1122,9 @@ void tareaConfigSerial() {
   }
 }
 
+/**
+ * @brief Detecta el flanco de pulsación del botón de configuración e inicia el antirrebote.
+ */
 void tareaBotonConfig() {
   if(stateMachine.GetState() != ST_CONFIG) return;
   static bool lastState = HIGH;
@@ -847,6 +1133,11 @@ void tareaBotonConfig() {
   lastState = currentState;
 }
 
+/**
+ * @brief Callback de entrada al estado GESTION (cambio de umbrales).
+ * @details Prepara la pantalla para introducir el primer umbral, ya sea de temperatura
+ *          o de Hall según el origen de las alarmas repetidas.
+ */
 void onEnterUmbral() {
   apagarLEDs(); lcd.clear(); lcd.setCursor(0,0); lcd.print("CAMBIA UMBRALES");
   digitalWrite(PIN_AZUL, HIGH); memset(umbralBuffer, 0, sizeof(umbralBuffer));
@@ -856,6 +1147,9 @@ void onEnterUmbral() {
   else { lcd.setCursor(0,1); lcd.print("T>"); }
 }
 
+/**
+ * @brief Callback de salida del estado GESTION: reinicia contadores de alarma del grupo gestionado.
+ */
 void onLeaveUmbral() { 
   apagarLEDs(); lcd.clear(); 
   if (gestionParaMonitorPuertas) { alarmaContadorPuertas = 0; alarmaCooldownPuertas = false; } 
@@ -863,6 +1157,11 @@ void onLeaveUmbral() {
   forzarBloqueo = false;
 }
 
+/**
+ * @brief Gestiona el teclado para introducir los nuevos umbrales en GESTION.
+ * @details Con '#' confirma cada valor (temp/luz o Hall/micro), 'D' inserta el punto
+ *          decimal y '*' sale del estado una vez completados ambos umbrales.
+ */
 void tareaTecladoUmbral() {
   if ((State)stateMachine.GetState() != ST_GESTION) return;
   char key = keypad.getKey();
@@ -904,6 +1203,12 @@ void tareaTecladoUmbral() {
   }
 }
 
+/**
+ * @brief Configuración inicial del sistema (se ejecuta una vez al arrancar).
+ * @details Inicializa periféricos (LCD, pines, SPI, RFID, servo), carga la EEPROM,
+ *          define las transiciones y callbacks de la máquina de estados y fija el
+ *          estado inicial en CONFIG.
+ */
 void setup() {
   Serial.begin(9600); 
   while(!Serial);
@@ -956,6 +1261,11 @@ void setup() {
   Serial.println("\n >>SISTEMA LISTO.<<");
 }
 
+/**
+ * @brief Bucle principal (se ejecuta continuamente).
+ * @details Actualiza el reloj interno, todas las tareas asíncronas y la máquina de
+ *          estados, y luego ejecuta las tareas de teclado, RFID, serial y botón.
+ */
 void loop() {
   if (!sistemaIniciado) { tareaInicioSistema.Update(); return; }
 
